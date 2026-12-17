@@ -1,6 +1,7 @@
 'use strict';
 const $=s=>document.querySelector(s);
 const cloud='https://s3.twcstorage.ru/bip-news-files/schedule/';
+const bucket='https://bip-news-files.s3.twcstorage.ru/schedule/';
 const mirror='./data/';
 const ctx=new AudioContext(), gain=ctx.createGain();
 gain.gain.value=0.45;gain.connect(ctx.destination);
@@ -13,7 +14,10 @@ function audioState(){
   if(!blocked && doc)plan();
 }
 ctx.onstatechange=audioState;
-$('#enable').onclick=()=>ctx.resume().catch(e=>status(e.message,true));
+function enableSound(){
+  if(ctx.state!=='running')ctx.resume().catch(e=>status(e.message,true));
+}
+$('#enable').onclick=enableSound;
 function dateKey(d){return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')}
 function select(s,d){
   return s.profiles.find(p=>p.date===dateKey(d))||
@@ -73,7 +77,7 @@ function tick(){
   for(const r of $('tbody').rows)r.classList.toggle('current',now>=+r.dataset.start&&now<+r.dataset.end)
 }
 async function request(base,key){
-  const r=await fetch(base+key,{cache:'no-store',credentials:'omit',signal:AbortSignal.timeout(key==='current.json'?12000:60000)});
+  const r=await fetch(base+key+(key==='current.json'?'?t='+Date.now():''),{cache:'no-store',credentials:'omit',signal:AbortSignal.timeout(key==='current.json'?18000:30000)});
   if(!r.ok)throw Error('HTTP '+r.status);return r
 }
 async function apply(data,offline,base){
@@ -81,21 +85,37 @@ async function apply(data,offline,base){
   if(!s.dailyProfiles||!s.profiles.some(p=>p.id===s.dailyProfiles.weekdays)||!s.profiles.some(p=>p.id===s.dailyProfiles.saturday))throw Error('Проверьте назначение профилей');
   const cache=await caches.open('mobile-bells-music');
   const next=new Map();
-  for(const a of s.sounds){
+  await Promise.all(s.sounds.map(async a=>{
     const k=a.objectKey;
     if(!/^sounds\/[a-f0-9]{64}\.(mp3|wav|ogg|m4a|flac|audio)$/.test(k))throw Error('Формат файла');
     const old=tracks.get(a.id);
-    if(old?.key===k){next.set(a.id,{...old,name:a.name});continue}
+    if(old?.key===k){next.set(a.id,{...old,name:a.name});return}
     const url=new URL(k,location.href);
     const saved=await cache.match(url);
     if(!saved&&offline)throw Error('Кеш неполный');
-    const bytes=await (saved||await request(base,k).catch(()=>request(base===cloud?mirror:cloud,k))).arrayBuffer();
-    const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
-    if(hash!==k.slice(7,71)){await cache.delete(url);throw Error('Контрольная сумма MP3')}
+    async function verified(response){
+      const bytes=await response.arrayBuffer();
+      const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
+      if(hash!==k.slice(7,71))throw Error('Контрольная сумма MP3');
+      return bytes;
+    }
+    let bytes;
+    if(saved){
+      try{bytes=await verified(saved)}catch(e){await cache.delete(url);if(offline)throw e}
+    }
+    const cached=!!bytes;
+    if(!cached){
+      $('#sync').textContent='Загрузка мелодий…';
+      try{bytes=await verified(await request(base,k))}
+      catch{
+        bytes=await Promise.any([bucket,cloud,mirror].filter(b=>b!==base)
+          .map(async b=>verified(await request(b,k))));
+      }
+    }
     const buffer=await ctx.decodeAudioData(bytes.slice(0));
-    if(!saved)await cache.put(url,new Response(bytes));
+    if(!cached)await cache.put(url,new Response(bytes));
     next.set(a.id,{buffer,name:a.name,key:k})
-  }
+  }));
   for(const p of s.profiles)for(const l of p.lessons)for(const k of ['start','end'])
     if(l[k]&&!next.has(sound(s,p,l,k)))throw Error('Не назначен звук · '+p.name);
   if(!offline)localStorage.setItem('mobile-bells',JSON.stringify(data));
@@ -105,22 +125,32 @@ async function sync(){
   if(busy)return;
   busy=true;$('#refresh').disabled=true;
   try{
-    let base=cloud;
-    let data;
-    try{
-      data=await (await request(cloud,'current.json')).json();
-    }catch(error){
-      console.warn('S3',error);
-      base=mirror;
-      data=await (await request(mirror,'current.json')).json();
+    async function snapshot(base){
+      const data=await (await request(base,'current.json')).json();
+      const published=Date.parse(data.publishedAt);
+      if(!data.version||!Number.isFinite(published)||!data.settings?.profiles?.length)
+        throw Error('Некорректная версия расписания');
+      return {base,data,published};
     }
-    const published=Date.parse(data.publishedAt);
-    if(!data.version||!Number.isFinite(published))throw Error('Некорректная версия расписания');
+    let timer;
+    const primary=snapshot(bucket);
+    const delayed=new Promise(resolve=>{
+      timer=setTimeout(resolve,3000);
+      primary.catch(resolve);
+    });
+    let result;
+    try{
+      result=await Promise.any([primary,delayed.then(()=>snapshot(cloud))]);
+    }catch{
+      result=await snapshot(mirror).catch(()=>null);
+    }finally{clearTimeout(timer)}
+    if(!result)throw Error('Нет связи с S3 и GitHub. Повтор автоматически');
+    const {base,data,published}=result;
     if(!doc||data.version!==doc.version){
       if(doc && published<=Date.parse(doc.publishedAt))throw Error('Получена устаревшая копия');
       await apply(data,false,base);
     }
-    $('#sync').textContent=(base===cloud?'S3':'Резерв GitHub · S3 недоступен')+
+    $('#sync').textContent=(base!==mirror?'S3':'Резерв GitHub · S3 недоступен')+
       ' · Изменено '+new Date(published).toLocaleString('ru-RU')+
       ' · Проверено '+new Date().toLocaleTimeString('ru-RU')+' · '+tracks.size+' аудиофайлов';
   }catch(e){
@@ -129,13 +159,17 @@ async function sync(){
   }finally{busy=false;$('#refresh').disabled=false}
 }
 async function boot(){
-  audioState();ctx.resume().catch(()=>{});
+  audioState();
+  document.addEventListener('click',e=>{
+    if(e.target!==$('#enable'))enableSound();
+  },{once:true});
   setInterval(tick,500);
   if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catch(console.error);
   try{const saved=localStorage.getItem('mobile-bells');if(saved){await apply(JSON.parse(saved),true);$('#sync').textContent='Сохранённая копия'}}catch(e){console.error(e)}
-  $('#refresh').onclick=sync;sync();setInterval(sync,30000);
+  $('#refresh').onclick=sync;sync();setInterval(sync,20000);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync()});
   window.addEventListener('pageshow',sync);
+  window.addEventListener('focus',sync);
   window.addEventListener('online',sync)
 }
 if(navigator.locks)navigator.locks.request('mobile-bells',{ifAvailable:true},async lock=>{
