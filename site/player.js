@@ -1,6 +1,7 @@
 'use strict';
 const $=s=>document.querySelector(s);
-const base='./data/';
+const cloud='https://s3.twcstorage.ru/bip-news-files/schedule/';
+const mirror='./data/';
 const ctx=new AudioContext(), gain=ctx.createGain();
 gain.gain.value=0.45;gain.connect(ctx.destination);
 let doc, tracks=new Map(), profile, events=[], pending=[], day, preview, busy=false, anchor=0;
@@ -71,11 +72,11 @@ function tick(){
   $('#next').textContent=events.find(e=>e.at>now)?.label||'Сегодня больше нет звонков';
   for(const r of $('tbody').rows)r.classList.toggle('current',now>=+r.dataset.start&&now<+r.dataset.end)
 }
-async function request(key){
-  const r=await fetch(base+key,{cache:'no-store',credentials:'omit',signal:AbortSignal.timeout(120000)});
+async function request(base,key){
+  const r=await fetch(base+key,{cache:'no-store',credentials:'omit',signal:AbortSignal.timeout(key==='current.json'?12000:60000)});
   if(!r.ok)throw Error('HTTP '+r.status);return r
 }
-async function apply(data,offline){
+async function apply(data,offline,base){
   const s=data.settings;
   if(!s.dailyProfiles||!s.profiles.some(p=>p.id===s.dailyProfiles.weekdays)||!s.profiles.some(p=>p.id===s.dailyProfiles.saturday))throw Error('Проверьте назначение профилей');
   const cache=await caches.open('mobile-bells-music');
@@ -88,7 +89,7 @@ async function apply(data,offline){
     const url=new URL(k,location.href);
     const saved=await cache.match(url);
     if(!saved&&offline)throw Error('Кеш неполный');
-    const bytes=await (saved||await request(k)).arrayBuffer();
+    const bytes=await (saved||await request(base,k).catch(()=>request(base===cloud?mirror:cloud,k))).arrayBuffer();
     const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
     if(hash!==k.slice(7,71)){await cache.delete(url);throw Error('Контрольная сумма MP3')}
     const buffer=await ctx.decodeAudioData(bytes.slice(0));
@@ -104,9 +105,24 @@ async function sync(){
   if(busy)return;
   busy=true;$('#refresh').disabled=true;
   try{
-    const data=await (await request('current.json')).json();
-    if(!doc||data.version!==doc.version)await apply(data,false);
-    $('#sync').textContent='Копия от ' + new Date(data.publishedAt).toLocaleString('ru-RU') + ' · Проверено · '+new Date().toLocaleTimeString('ru-RU')+' · '+tracks.size+' аудиофайлов'
+    let base=cloud;
+    let data;
+    try{
+      data=await (await request(cloud,'current.json')).json();
+    }catch(error){
+      console.warn('S3',error);
+      base=mirror;
+      data=await (await request(mirror,'current.json')).json();
+    }
+    const published=Date.parse(data.publishedAt);
+    if(!data.version||!Number.isFinite(published))throw Error('Некорректная версия расписания');
+    if(!doc||data.version!==doc.version){
+      if(doc && published<=Date.parse(doc.publishedAt))throw Error('Получена устаревшая копия');
+      await apply(data,false,base);
+    }
+    $('#sync').textContent=(base===cloud?'S3':'Резерв GitHub · S3 недоступен')+
+      ' · Изменено '+new Date(published).toLocaleString('ru-RU')+
+      ' · Проверено '+new Date().toLocaleTimeString('ru-RU')+' · '+tracks.size+' аудиофайлов';
   }catch(e){
     $('#sync').textContent=(doc?'Работаем по сохранённой копии':'Расписание не загружено')+' · '+e.message;
     console.error(e)
@@ -117,7 +133,9 @@ async function boot(){
   setInterval(tick,500);
   if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catch(console.error);
   try{const saved=localStorage.getItem('mobile-bells');if(saved){await apply(JSON.parse(saved),true);$('#sync').textContent='Сохранённая копия'}}catch(e){console.error(e)}
-  $('#refresh').onclick=sync;sync();setInterval(sync,60000);
+  $('#refresh').onclick=sync;sync();setInterval(sync,30000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync()});
+  window.addEventListener('pageshow',sync);
   window.addEventListener('online',sync)
 }
 if(navigator.locks)navigator.locks.request('mobile-bells',{ifAvailable:true},async lock=>{
